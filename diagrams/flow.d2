@@ -1,0 +1,20 @@
+...@_style
+direction: right
+
+history: Viewing history CSVs\nper user, never in git {class: store}
+parse: Parse and match\nto TMDB
+weights: Weights per title\nepisodes, thumbs, recency
+taste: Taste profile\ngenres, keywords, countries
+cands: Candidates\n8 sources
+score: Score\nsupport, taste,\nrating, recency
+rows: Rows\nseries, films,\ntrue crime, local
+llm: LLM writes one\nreason per pick
+
+history -> parse
+parse -> weights
+weights -> taste
+weights -> cands
+taste -> cands
+cands -> score
+score -> rows
+rows -> llm

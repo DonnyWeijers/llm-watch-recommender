@@ -1,5 +1,7 @@
 # LLM watch recommender
 
+[![Tests](https://github.com/DonnyWeijers/llm-watch-recommender/actions/workflows/tests.yml/badge.svg)](https://github.com/DonnyWeijers/llm-watch-recommender/actions/workflows/tests.yml)
+
 Personal series and film recommendations from your own streaming-service viewing history (Netflix, Prime and others),
 combining a transparent content-based recommender on TMDB with an LLM for extra candidates and one-line reasons.
 Every change is measured with a **time-split backtest**, and the LLM's jobs are benchmarked across models and
@@ -13,17 +15,7 @@ reasoning efforts.
 
 ## How it works
 
-```mermaid
-flowchart LR
-  H["Viewing history CSVs<br/>(per user, never in git)"] --> P["Parse + match to TMDB<br/>series without seasons,<br/>alt titles, overrides"]
-  P --> W["Weights per title<br/>episodes · thumbs · recency<br/>(half-life 3 years)"]
-  W --> T["Taste profile<br/>genres · idf-weighted keywords ·<br/>countries; negatives pull down"]
-  W --> C
-  T --> C["Candidates (8 sources)<br/>similar · themes · services ·<br/>people · films · trending ·<br/>true crime/local · AI"]
-  C --> S["Score<br/>0.4 support + 0.35 taste<br/>+ 0.15 rating + 0.1 recency"]
-  S --> R["Rows<br/>series · films ·<br/>true crime · local"]
-  R --> L["LLM writes one<br/>reason per pick"]
-```
+![How it works](diagrams/flow.svg)
 
 **Signals.** A series weighs `1 + log2(1 + episodes)` (max 6); a film 2 to 4, depending on how much the user watches
 films. A loved title adds 2, liked 1, being on their list 1. Thumbs-down and titles abandoned within minutes weigh 0,
