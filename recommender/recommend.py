@@ -56,10 +56,10 @@ REASON_LANGS = os.environ.get("REASON_LANGS", "en").split(",")  # e.g. "nl,en": 
 
 # LLM via OpenRouter: one key with its own monthly cap, exact cost per call (usage.cost)
 OPENROUTER_KEY_FILE = Path(os.path.expanduser(os.environ.get("OPENROUTER_KEY_FILE", "~/.config/openrouter/recommendations.key")))
-LLM_MODEL = os.environ.get("REC_LLM_MODEL", "openai/gpt-6-luna")
-LLM_EFFORT = os.environ.get("REC_LLM_EFFORT", "medium")
-CAND_MODEL = os.environ.get("REC_CAND_MODEL", "deepseek/deepseek-v4.1-flash")
-CAND_EFFORT = os.environ.get("REC_CAND_EFFORT", "high")
+LLM_MODEL = os.environ.get("REC_LLM_MODEL", "openai/gpt-6.2-sol")
+LLM_EFFORT = os.environ.get("REC_LLM_EFFORT", "low")
+CAND_MODEL = os.environ.get("REC_CAND_MODEL", "openai/gpt-6.2-sol")
+CAND_EFFORT = os.environ.get("REC_CAND_EFFORT", "low")
 LLM_MODE = os.environ.get("REC_LLM_MODE", "reasons")  # reasons: the score picks, the LLM explains | pick: the LLM picks
 AI_CANDIDATES = os.environ.get("REC_AI_CANDIDATES", "1") == "1"
 EUR_PER_USD = float(os.environ.get("EUR_PER_USD", "0.86"))

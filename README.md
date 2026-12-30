@@ -29,8 +29,8 @@ The top of `recommend.py` lists the CSV formats. Without an OpenRouter key the p
 | Setting | Default | |
 |---|---|---|
 | `REGION`, `TMDB_LANGUAGE`, `REASON_LANGS` | `NL`, `en-US`, `en` | `REASON_LANGS=nl,en` gives two reasons per title |
-| `REC_LLM_MODEL`, `REC_LLM_EFFORT` | GPT-6 Luna, medium | writes the reasons |
-| `REC_CAND_MODEL`, `REC_CAND_EFFORT` | DeepSeek V4.1 Flash, high | names titles |
+| `REC_LLM_MODEL`, `REC_LLM_EFFORT` | GPT-6.2 Sol, low | writes the reasons |
+| `REC_CAND_MODEL`, `REC_CAND_EFFORT` | GPT-6.2 Sol, low | names titles |
 | `REC_AI_CANDIDATES`, `REC_AI_TITLES` | `1`, `60` | the LLM's own suggestions: on or off, and how many |
 
 Per user, `history/<user>/prefs.json` holds `exclude` (anime, animation, kids) and `persona` for the prompts, and
@@ -90,19 +90,22 @@ an LLM that picked the rows itself did worse for user A (12 %) than the score (3
 
 ## Which model
 
-The October comparison, 4 runs per model, counted titles an LLM named that were watched after the cut:
+Since 30 December 2026 GPT-6.2 Sol at low effort does both jobs. It is the better model in the benchmark of my
+[subtitle translation](https://github.com/DonnyWeijers/llm-subtitle-translation#benchmark). It was not tested on recommendations. For 7 people I expect about 1.40 euro a month; GPT-6 Luna with DeepSeek V4.1 Flash cost 0.15.
+
+The October comparison on recommendations, 4 runs per model, counted titles an LLM named that were watched after the cut:
 
 | Model | Hits | Euro per call |
 |---|---|---|
 | GPT-6 Sol, max effort | 14 | 0.031 |
 | Claude Opus 5.5 | 12 | 0.026 |
-| **DeepSeek V4.1 Flash, high (in use)** | 10 | 0.003 |
-| GPT-6 Luna, medium (in use for the reasons) | 8 to 10 | 0.0007 |
+| DeepSeek V4.1 Flash, high | 10 | 0.003 |
+| GPT-6 Luna, medium | 8 to 10 | 0.0007 |
 
-The same model varied by 2 to 5 hits between runs, so this table can't separate them. `bench_models.py` now has a sharper test:
-it hides 30 % of what a user watched, shows the model the rest and counts the hidden titles it names. On the same three users
-that gives 678 titles to find. It also reports niche hits, wasted suggestions, picks and, with a blind judge, the reasons. New
-results follow in January 2027.
+The same model varied by 2 to 5 hits between runs, so this table can't separate them. `bench_models.py` has a sharper test: it
+hides 30 % of what a user watched, shows the model the rest and counts the hidden titles it names. On the same three users that
+gives 678 titles to find. It also reports niche hits, wasted suggestions, picks and, with a blind judge, the reasons. I have not
+run it with paid models yet.
 
 A model may know which older titles became popular later, so compare models with each other and not with the TMDB sources.
 
