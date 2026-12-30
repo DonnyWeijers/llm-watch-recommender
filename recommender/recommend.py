@@ -10,7 +10,8 @@ Input:  history/<user>/*.csv: exports from streaming services (never commit them
           (netflix_import.py makes ratings/abandoned from a Netflix data request)
         history/<user>/overrides.csv  Title,tmdb   fixes for matches: tv:<id> | movie:<id> | skip
         history/<user>/prefs.json     {"exclude": ["anime", "animation", "kids"], "persona": "a retired teacher"}
-Output: data/<user>/recommendations.json, data/<user>/index.html, data/<user>/unmatched.txt, data/costs.csv
+Output: data/<user>/recommendations.json, data/<user>/index.html, data/<user>/unmatched.txt, data/<user>/shown.json
+        (what was on the page per run), data/costs.csv
 Data:   TMDB (cached on disk) for matching, details and candidates; OpenRouter (optional) for extra candidates and
         one-line reasons. Only titles leave the machine, never the raw history.
 
@@ -20,10 +21,12 @@ How it works:
      abandoned titles pull theirs down
   3. candidates from several sources: TMDB recommendations/similar of the strongest titles, discover on the most
      distinctive keywords ("themes"), popular on the user's own services, other work of the creators and lead actors
-     ("people"), well-rated films in their genres, trending, and free-form LLM suggestions resolved on TMDB ("ai")
+     ("people"), well-rated films in their genres, trending, and an LLM's own suggestions resolved on TMDB ("ai")
   4. score = 0.4 support (how many of their titles point here, log-scaled, popularity-damped) + 0.35 taste fit
-     + 0.15 rating + 0.1 recency; rows (series, films, true crime, local) are filled by score
-  5. the LLM writes one short reason per pick (REC_LLM_MODE=reasons, default) or picks the rows itself (pick)
+     + 0.15 rating + 0.1 recency; rows (series, films, true crime, local) are filled by score. The row "finds" holds
+     the LLM's suggestions in its own order: niche titles have few keywords and votes, so the score never picks them
+  5. a title shown in 3 runs without being watched rests for 6 weeks, so the page keeps changing
+  6. the LLM writes one short reason per pick (REC_LLM_MODE=reasons, default) or picks the rows itself (pick)
 evaluate.py replays the history at earlier dates and scores what the user watched afterwards.
 """
 import collections
@@ -68,6 +71,9 @@ ANCHORS = int(os.environ.get("REC_ANCHORS", 60))  # strongest titles whose TMDB 
 POOL = int(os.environ.get("REC_POOL", 400))  # candidates that get full details and a score
 PEOPLE_ANCHORS = 8  # strongest titles whose creators/directors and lead actors bring their other work
 PER_ROW = 12
+AI_TITLES = int(os.environ.get("REC_AI_TITLES", 60))  # titles to ask the LLM for; part is unknown to TMDB or seen already
+REST_AFTER, REST_DAYS = 3, 42  # shown in 3 runs and not watched: off the page for 6 weeks
+CALL_SECONDS = 300  # a whole LLM call; the timeout in requests only counts the silence between two bytes
 
 # streaming services: history file prefix -> TMDB watch-provider id
 SERVICE_PROVIDERS = {"netflix": 8, "videoland": 72, "skyshowtime": 1773, "hbomax": 1899, "prime": 119, "nlziet": 472,
@@ -415,6 +421,7 @@ def build(tmdb, hist):
             o["episodes"] += it["episodes"]
             for k in ("seasons", "kinds", "services"):
                 o[k] |= it[k]
+            o["last"] = max(filter(None, (o["last"], it["last"])), default=None)
             continue
         anchors.append({"kind": m[0], "id": m[1], "item": it, "details": d,
                         "title": d.get("name") or d.get("title")})
@@ -551,8 +558,10 @@ def build(tmdb, hist):
     # 8. AI: free-form suggestions from the taste profile, resolved on TMDB
     if AI_CANDIDATES and openrouter_key() and len(pos) >= 3:
         try:
-            for kind, r in ai_candidates(tmdb, pos, neg, prefs):
+            for i, (kind, r) in enumerate(ai_candidates(tmdb, pos, neg, prefs)):
                 add(kind, r, 1.5, tag="ai")
+                if (kind, r["id"]) in cand:
+                    cand[(kind, r["id"])].setdefault("ai_rank", i)
         except Exception as e:  # noqa: BLE001 - the other sources still fill the page
             log(f"ai candidates: {e}")
     src_count = collections.Counter(x for c in cand.values() for x in c["src"])
@@ -574,7 +583,8 @@ def build(tmdb, hist):
         if skip(s):
             continue
         is_local = LOCAL_COUNTRY in s["countries"]
-        if s["votes"] < (2 if is_local else 25) or (s["votes"] >= 25 and s["vote"] < 5.8):
+        # a low rating counts from 25 votes; few votes is no reason to drop a title (niche documentaries, reality)
+        if (s["votes"] < 1 and "ai" not in c["src"]) or (s["votes"] >= 25 and s["vote"] < 5.8):
             continue
         content = taste(s)
         year = int(s["year"] or 0)
@@ -591,6 +601,7 @@ def build(tmdb, hist):
         s["truecrime"] = bool(likes_tc and ("truecrime" in c["tags"] or (true_crime and true_crime[0] in s["keywords"])
                                             or (99 in s["genres"] and 80 in s["genres"])))
         s["local"] = likes_local and is_local
+        s["ai_rank"] = c.get("ai_rank")
         pool.append(s)
     pool.sort(key=lambda s: -s["score"])
 
@@ -616,23 +627,46 @@ def openrouter_key():
 
 
 def openrouter_call(text, model=None, effort=None):
-    """One JSON-answer call; the exact cost (usage.cost) goes to data/costs.csv."""
+    return ask(text, model, effort)[0]
+
+
+def ask(text, model=None, effort=None):
+    """One JSON-answer call, tried twice -> (answer, USD). The exact cost (usage.cost) also goes to data/costs.csv."""
     model = model or LLM_MODEL
     effort = effort if effort is not None else (LLM_EFFORT if model == LLM_MODEL else None)
-    r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=180,
-                      headers={"Authorization": f"Bearer {openrouter_key()}", "Content-Type": "application/json"},
-                      json={"model": model, "temperature": 0.4, "usage": {"include": True},
-                            "response_format": {"type": "json_object"},
-                            **({"reasoning": {"effort": effort}} if effort else {}),
-                            "messages": [{"role": "user", "content": text}]})
-    if r.status_code != 200:
-        raise RuntimeError(f"OpenRouter HTTP {r.status_code}: {r.text[:200]}")
-    j = r.json()
-    u = j.get("usage") or {}
-    log_cost(model, u.get("prompt_tokens", 0), u.get("completion_tokens", 0), float(u.get("cost") or 0))
-    content = j["choices"][0]["message"]["content"] or ""
-    m = re.search(r"\{.*\}", content, re.S)
-    return json.loads(m.group(0) if m else content)
+    body = {"model": model, "usage": {"include": True}, "response_format": {"type": "json_object"},
+            "max_tokens": 32000,  # without it OpenRouter reserves credit for the model's full output limit
+            **({"reasoning": {"effort": effort}} if effort else {}), "messages": [{"role": "user", "content": text}]}
+    for last_try in (False, True):
+        try:
+            j = post_json(body)
+            u = j.get("usage") or {}
+            usd = float(u.get("cost") or 0)
+            log_cost(model, u.get("prompt_tokens", 0), u.get("completion_tokens", 0), usd)
+            content = j["choices"][0]["message"]["content"] or ""
+            m = re.search(r"\{.*\}", content, re.S)
+            return json.loads(m.group(0) if m else content), usd
+        except (requests.RequestException, KeyError, ValueError, TimeoutError) as e:
+            if last_try:
+                raise
+            log(f"{model}: {type(e).__name__}, trying once more")
+            time.sleep(5)
+
+
+def post_json(body):
+    """POST with a deadline for the whole answer. A refused call (4xx: bad key, no credit) is not worth a second try."""
+    end = time.monotonic() + CALL_SECONDS
+    with requests.post("https://openrouter.ai/api/v1/chat/completions", json=body, stream=True, timeout=(10, 120),
+                       headers={"Authorization": f"Bearer {openrouter_key()}"}) as r:
+        if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+            raise RuntimeError(f"OpenRouter HTTP {r.status_code}: {r.text[:200]}")
+        r.raise_for_status()
+        data = b""
+        for chunk in r.iter_content(None):
+            data += chunk
+            if time.monotonic() > end:
+                raise TimeoutError(f"no full answer in {CALL_SECONDS} s")
+    return json.loads(data)
 
 
 def log_cost(model, tin, tout, usd):
@@ -646,26 +680,54 @@ def log_cost(model, tin, tout, usd):
         fh.write(f"{dt.datetime.now():%Y-%m-%d %H:%M},{COST['user']},{model},{tin},{tout},{usd:.5f}\n")
 
 
+def ai_prompt(known, neg, prefs):
+    """known: (title, kind, weight), strongest first. The first 60 show the taste, the rest only says what is seen."""
+    return json.dumps({
+        "task": f"You help {prefs.get('persona') or 'someone'} find new series and films. Name {AI_TITLES} titles they "
+                "would choose themselves, best first, based on what they watched (weight = how much it says about their "
+                "taste). Look for the specific things they come back to: subjects, people, formats, countries, mood. "
+                "Mix well-known titles with niche ones, such as documentaries, reality or local titles if they watch "
+                "those. Name nothing that is in either list, and nothing like 'not_for_them'. Use the original title "
+                'and the year of first release. Answer as JSON: {"titles": [{"title": "...", "year": 2020, '
+                '"type": "tv"|"movie"}]}.',
+        "today": f"{NOW}", "what_they_watched": [f"{t} ({k}, {w:.1f})" for t, k, w in known[:60]],
+        "also_seen": [t for t, *_ in known[60:]], "not_for_them": neg}, ensure_ascii=False)
+
+
+def resolve(tmdb, t):
+    """An LLM's {"title", "year", "type"} -> (kind, TMDB result), or None if TMDB has nothing with that name."""
+    if not isinstance(t, dict) or not t.get("title"):
+        return None
+    kind, name = "tv" if t.get("type") == "tv" else "movie", norm(str(t["title"]))
+    for year in dict.fromkeys((t.get("year"), None)):  # the year is often one off
+        q = {"query": t["title"], **({"first_air_date_year" if kind == "tv" else "year": year} if year else {})}
+        for x in (tmdb.get(f"/search/{kind}", ttl_days=30, **q) or {}).get("results", [])[:5]:
+            names = [norm(x[k]) for k in ("name", "original_name", "title", "original_title") if x.get(k)]
+            # nothing released after NOW: evaluate.py replays an earlier date, and the LLM knows what came out since
+            if (x.get("first_air_date") or x.get("release_date") or "9999") <= f"{NOW}" and names \
+                    and max(difflib.SequenceMatcher(None, name, n).ratio() for n in names) >= 0.85:
+                return kind, x
+    return None
+
+
+def taste_prompt(pos, neg, prefs):
+    known = [(a["title"], a["kind"], a["weight"]) for a in sorted(pos, key=lambda a: -a["weight"])]
+    nope = [summary("tv" if "name" in d else "movie", d)["title"] for d, w in neg if w <= -1.5][:30]
+    return ai_prompt(known, nope, prefs)
+
+
 def ai_candidates(tmdb, pos, neg, prefs):
-    """~20 titles the LLM thinks fit (series and films), resolved via TMDB search; one cheap call per user/run."""
-    top = [f"{a['title']} ({a['kind']})" for a in sorted(pos, key=lambda a: -a["weight"])[:30]]
-    nope = [summary("tv" if "name" in d else "movie", d)["title"] for d, w in neg if w <= -1.5][:15]
-    text = json.dumps({"task": f"You help {prefs.get('persona') or 'someone'} find new series and films. Name 20 titles "
-                               "(series and films, lesser-known ones too) that fit what they watched and are not in "
-                               "the list; nothing like 'not_for_them'. Answer as JSON: "
-                               '{"titles": [{"title": "...", "year": 2020, "type": "tv"|"movie"}]}.',
-                       "today": f"{NOW}", "what_they_watched": top, "not_for_them": nope}, ensure_ascii=False)
-    out = []
-    for t in (openrouter_call(text, CAND_MODEL, CAND_EFFORT).get("titles") or [])[:25]:
-        kind = "tv" if t.get("type") == "tv" else "movie"
-        q = {"query": t.get("title") or ""}
-        if t.get("year"):
-            q["first_air_date_year" if kind == "tv" else "year"] = t["year"]
-        res = (tmdb.get(f"/search/{kind}", ttl_days=30, **q) or {}).get("results", [])
-        # nothing released after NOW: evaluate.py replays an earlier date, and the LLM knows what came out since
-        if res and (res[0].get("first_air_date") or res[0].get("release_date") or "9999") <= f"{NOW}":
-            out.append((kind, res[0]))
-    return out
+    """Titles the LLM thinks fit, best first, resolved on TMDB; one call per user and run."""
+    return resolve_all(tmdb, openrouter_call(taste_prompt(pos, neg, prefs), CAND_MODEL, CAND_EFFORT))
+
+
+def resolve_all(tmdb, answer):
+    out = {}
+    for t in answer.get("titles") or []:
+        got = resolve(tmdb, t)
+        if got:
+            out.setdefault((got[0], got[1]["id"]), got)
+    return list(out.values())
 
 
 SECTION_DEFS = [
@@ -676,13 +738,38 @@ SECTION_DEFS = [
 ]
 
 
-def row_lists(res, n=35):
-    return {name: [s for s in res["pool"] if test(s)][:n] for name, _, test in SECTION_DEFS}
+FINDS = ("finds", "You may not know these")  # the LLM's own suggestions, as far as no other row shows them
+
+
+def resting(shown):
+    """shown = {run date: [[kind, id], ...]}. Titles that had their REST_AFTER runs and are off the page for now."""
+    runs = {}
+    for day, keys in sorted(shown.items()):
+        day = dt.date.fromisoformat(day)
+        for k in map(tuple, keys):
+            last, n = runs.get(k, (day, 0))
+            runs[k] = (day, 1 if (day - last).days > REST_DAYS else n + 1)
+    return {k for k, (last, n) in runs.items() if n >= REST_AFTER and (NOW - last).days <= REST_DAYS}
+
+
+def row_lists(res, n=35, rest=frozenset()):
+    pool = [s for s in res["pool"] if key_of(s) not in rest]
+    return {name: [s for s in pool if test(s)][:n] for name, _, test in SECTION_DEFS}
+
+
+def finds(res, rows, rest=frozenset()):
+    used = {key_of(s) for lst in rows.values() for s in lst} | set(rest)
+    return sorted((s for s in res["pool"] if s["ai_rank"] is not None and key_of(s) not in used),
+                  key=lambda s: s["ai_rank"])[:PER_ROW]
 
 
 def llm_rows(profile, rows, reasons_only=True):
+    return openrouter_call(rows_prompt(profile, rows, reasons_only))
+
+
+def rows_prompt(profile, rows, reasons_only=True):
     """reasons_only: one short reason per given title, in every REASON_LANGS language. Else: the LLM picks 8-12
-    titles per row from the candidates and writes the reasons. Returns {row: [{"id", "reason_<lang>", ...}]}."""
+    titles per row from the candidates and writes the reasons. The answer: {row: [{"id", "reason_<lang>", ...}]}."""
     langs = ", ".join(REASON_LANGS)
     keys = ", ".join(f'"reason_{lang}": "..."' for lang in REASON_LANGS)
     if reasons_only:
@@ -701,19 +788,22 @@ def llm_rows(profile, rows, reasons_only=True):
               "sections": {name: [{"id": s["id"], "title": s["title"], "year": s["year"], "genres": s["genre_names"],
                                    "because_they_watched": list(s["because_all"])[:3], "overview": s["overview"][:200]}
                                   for s in cands] for name, cands in rows.items() if cands}}
-    return openrouter_call(json.dumps(prompt, ensure_ascii=False))
+    return json.dumps(prompt, ensure_ascii=False)
 
 
-def sections(res):
+def sections(res, rest=frozenset()):
     """The page: per row the best-scored titles (or the LLM's picks in pick mode), each with a reason."""
-    rows = {name: lst[:PER_ROW] for name, lst in row_lists(res).items() if lst}
-    by_id = {(name, s["id"]): s for name, lst in row_lists(res).items() for s in lst}
+    longer = row_lists(res, rest=rest)
+    rows = {name: lst[:PER_ROW] for name, lst in longer.items() if lst}
+    if found := finds(res, rows, rest):
+        rows[FINDS[0]] = longer[FINDS[0]] = found
+    by_id = {(name, s["id"]): s for name, lst in longer.items() for s in lst}
     out = {name: [dict(s) for s in lst] for name, lst in rows.items()}
     if not openrouter_key():
         return out
     try:
         if LLM_MODE == "pick":
-            got = llm_rows(res["profile"], row_lists(res), reasons_only=False)
+            got = llm_rows(res["profile"], longer, reasons_only=False)
             out = {name: [dict(by_id[(name, p.get("id"))], **p) for p in got.get(name, []) if (name, p.get("id")) in by_id]
                    for name in rows}
         else:
@@ -732,7 +822,7 @@ def sections(res):
 def render(user, secs):
     lang = REASON_LANGS[0]
     rows = []
-    for name, title, _ in SECTION_DEFS:
+    for name, title in [d[:2] for d in SECTION_DEFS] + [FINDS]:
         cards = []
         for s in secs.get(name, []):
             reason = s.get(f"reason_{lang}") or (f"Because you watched {s['because']}" if s.get("because") else "")
@@ -752,10 +842,18 @@ def render(user, secs):
 
 def run_user(tmdb, user):
     COST["user"] = user
-    res = build(tmdb, HIST / user)
-    secs = sections(res)
     out = DATA / user
     out.mkdir(parents=True, exist_ok=True)
+    try:
+        shown = json.loads((out / "shown.json").read_text())
+    except (OSError, ValueError):
+        shown = {}
+    shown.pop(f"{NOW}", None)  # a second run on one day is not a second week
+    res = build(tmdb, HIST / user)
+    secs = sections(res, resting(shown))
+    shown = {d: v for d, v in shown.items() if (NOW - dt.date.fromisoformat(d)).days <= 180}
+    shown[f"{NOW}"] = [key_of(s) for lst in secs.values() for s in lst]
+    (out / "shown.json").write_text(json.dumps(shown))
     (out / "unmatched.txt").write_text("\n".join(res["unmatched"]) + "\n")
     (out / "recommendations.json").write_text(json.dumps(
         {"date": f"{NOW}", "sections": secs, "sources": res["src_count"]}, ensure_ascii=False, indent=1, default=list))

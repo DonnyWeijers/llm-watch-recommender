@@ -108,8 +108,10 @@ def rows_ranking(res):
 
 def llm_ranking(res):
     """The LLM's picks per row (as on the page in pick mode), interleaved row by row."""
-    rows = rec.row_lists(res)
-    out = rec.llm_rows(res["profile"], rows, reasons_only=False)
+    return picks_ranking(rec.row_lists(res), rec.llm_rows(res["profile"], rec.row_lists(res), reasons_only=False))
+
+
+def picks_ranking(rows, out):
     return interleave([[(next((s["kind"] for s in rows[n] if s["id"] == p.get("id")), None), p.get("id"))
                         for p in out.get(n, []) if isinstance(p, dict)] for n in rows])
 

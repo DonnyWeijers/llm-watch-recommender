@@ -27,6 +27,7 @@ def load(name):
 
 rec = load("recommend")
 ev = load("evaluate")
+bench = load("bench_models")
 
 
 def write_csv(path, header, rows):
@@ -155,7 +156,88 @@ class BuildEndToEnd(unittest.TestCase):
         self.assertEqual(len(res["anchors"]), 3)
         self.assertEqual(res["pool"][0]["id"], 4)  # the crime/detective candidate beats the comedies
         self.assertTrue(all(s["id"] >= 4 for s in res["pool"]))  # watched titles are never suggested
-        self.assertEqual(res["pool"][0]["because"] in {"Show 1", "Show 2", "Show 3"}, True)
+        self.assertIn(res["pool"][0]["because"], {"Show 1", "Show 2", "Show 3"})
+
+
+class Rotation(unittest.TestCase):
+    def test_rests_after_three_runs_and_comes_back(self):
+        weeks = {f"{dt.date(2026, 1, 4) + dt.timedelta(days=7 * i)}": [["tv", 1]] + ([["tv", 2]] if i else []) for i in range(3)}
+        rec.NOW = dt.date(2026, 1, 25)
+        self.assertEqual(rec.resting(weeks), {("tv", 1)})
+        rec.NOW = dt.date(2026, 3, 8)
+        self.assertEqual(rec.resting(weeks), set())
+        weeks["2026-03-08"] = [["tv", 1]]  # a fresh start: it gets its three runs again
+        rec.NOW = dt.date(2026, 3, 15)
+        self.assertEqual(rec.resting(weeks), set())
+        rec.NOW = dt.date.today()
+
+
+class Resolve(unittest.TestCase):
+    def tmdb(self, results):
+        t = FakeTmdb()
+        t.get = lambda path, ttl_days=7, **q: {"results": [] if q.get("year") == 1999 else results}
+        return t
+
+    def test_wrong_year_is_tried_without_and_other_names_are_refused(self):
+        film = {"id": 5, "title": "The Quiet Harbour", "release_date": "2001-05-01"}
+        got = rec.resolve(self.tmdb([film]), {"title": "The Quiet Harbour", "year": 1999, "type": "movie"})
+        self.assertEqual((got[0], got[1]["id"]), ("movie", 5))
+        self.assertIsNone(rec.resolve(self.tmdb([film]), {"title": "Loud City", "year": 2001, "type": "movie"}))
+        self.assertIsNone(rec.resolve(self.tmdb([dict(film, release_date="2999-01-01")]), {"title": "The Quiet Harbour"}))
+        self.assertIsNone(rec.resolve(self.tmdb([film]), "The Quiet Harbour"))
+
+
+class Calls(unittest.TestCase):
+    def setUp(self):
+        self.old = rec.post_json, rec.log_cost, rec.time.sleep
+        rec.log_cost = lambda *a: None
+        rec.time.sleep = lambda s: None
+
+    def tearDown(self):
+        rec.post_json, rec.log_cost, rec.time.sleep = self.old
+
+    def answers(self, *todo):
+        todo = list(todo)
+
+        def post(body):
+            x = todo.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return {"choices": [{"message": {"content": x}}], "usage": {"cost": 0.01}}
+        rec.post_json = post
+
+    def test_second_try_after_a_hang_or_half_an_answer(self):
+        self.answers(TimeoutError(), 'Sure: {"titles": []}')
+        self.assertEqual(rec.ask("x", "m"), ({"titles": []}, 0.01))
+        self.answers('{"titles": [', '{"titles": [1]}')
+        self.assertEqual(rec.ask("x", "m")[0], {"titles": [1]})
+
+    def test_refused_call_is_not_repeated(self):
+        self.answers(RuntimeError("HTTP 402"), "{}")
+        with self.assertRaises(RuntimeError):
+            rec.ask("x", "m")
+
+
+class Bench(unittest.TestCase):
+    def test_hidden_titles_are_not_in_the_prompt_and_count_as_hits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hist = Path(tmp)
+            write_csv(hist / "netflix-history.csv", ["Title", "Date"],
+                      [[f"Show {i}: Season 1: Episode {e}", f"2025-01-0{e}"] for i in range(1, 9) for e in (1, 2)])
+            old, bench.MIN_TITLES = bench.MIN_TITLES, 5
+            res, _ = bench.replay(FakeTmdb(), hist)
+            cases = list(bench.hidden_cases("a", res))
+            bench.MIN_TITLES = old
+        self.assertEqual(len(cases), bench.FOLDS)
+        case = cases[0]
+        self.assertEqual(len(case["truth"]), 2)
+        for _, i in case["truth"]:
+            self.assertNotIn(f"Show {i}", case["text"])
+        named = [{"title": f"Show {i}", "type": "tv"} for i in range(1, 11)]
+        tmdb = FakeTmdb()
+        tmdb.get = lambda path, ttl_days=7, **q: {"results": [dict(tmdb.show(int(q["query"].split()[-1])))]}
+        s = bench.score_candidates(tmdb, case, {"titles": named})
+        self.assertEqual((s["named"], s["hits"], s["wasted"]), (10, 2, 6))  # 8 watched, 2 of them hidden
 
 
 if __name__ == "__main__":
