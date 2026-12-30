@@ -681,23 +681,30 @@ def openrouter_call(text, model=None, effort=None):
 
 
 def ask(text, model=None, effort=None):
-    """One JSON-answer call, tried twice -> (answer, USD). The exact cost (usage.cost) also goes to data/costs.csv."""
+    """One call that answers with a JSON object, tried twice -> (answer, USD of both tries). An exception carries the USD
+    too, as .usd. The exact cost (usage.cost) also goes to data/costs.csv."""
     model = model or LLM_MODEL
     effort = effort if effort is not None else (LLM_EFFORT if model == LLM_MODEL else None)
     body = {"model": model, "usage": {"include": True}, "response_format": {"type": "json_object"},
             "max_tokens": 32000,  # without it OpenRouter reserves credit for the model's full output limit
             **({"reasoning": {"effort": effort}} if effort else {}), "messages": [{"role": "user", "content": text}]}
+    spent = 0.0
     for last_try in (False, True):
         try:
             j = post_json(body)
             u = j.get("usage") or {}
             usd = float(u.get("cost") or 0)
+            spent += usd
             log_cost(model, u.get("prompt_tokens", 0), u.get("completion_tokens", 0), usd)
             content = j["choices"][0]["message"]["content"] or ""
             m = re.search(r"\{.*\}", content, re.S)
-            return json.loads(m.group(0) if m else content), usd
+            answer = json.loads(m.group(0) if m else content)
+            if not isinstance(answer, dict):
+                raise ValueError("the answer is not a JSON object")
+            return answer, spent
         except (requests.RequestException, KeyError, ValueError, TimeoutError) as e:
             if last_try:
+                e.usd = spent
                 raise
             log(f"{model}: {type(e).__name__}, trying once more")
             time.sleep(5)
@@ -746,7 +753,7 @@ def ai_prompt(known, neg, prefs):
 
 def resolve(tmdb, t):
     """An LLM's {"title", "year", "type"} -> (kind, TMDB result), or None if TMDB has nothing with that name."""
-    if not isinstance(t, dict) or not t.get("title"):
+    if not isinstance(t, dict) or not isinstance(t.get("title"), str) or not t["title"]:
         return None
     kind, name = "tv" if t.get("type") == "tv" else "movie", norm(str(t["title"]))
     for year in dict.fromkeys((t.get("year"), None)):  # the year is often one off
@@ -771,9 +778,13 @@ def ai_candidates(tmdb, pos, neg, prefs):
     return resolve_all(tmdb, openrouter_call(taste_prompt(pos, neg, prefs), CAND_MODEL, CAND_EFFORT))
 
 
+def titles_in(answer):
+    return answer["titles"] if isinstance(answer.get("titles"), list) else []
+
+
 def resolve_all(tmdb, answer):
     out = {}
-    for t in answer.get("titles") or []:
+    for t in titles_in(answer):
         got = resolve(tmdb, t)
         if got:
             out.setdefault((got[0], got[1]["id"]), got)
@@ -814,7 +825,14 @@ def finds(res, rows, rest=frozenset()):
 
 
 def llm_rows(profile, rows, reasons_only=True):
-    return openrouter_call(rows_prompt(profile, rows, reasons_only))
+    return clean_rows(openrouter_call(rows_prompt(profile, rows, reasons_only)))
+
+
+def clean_rows(answer):
+    """{row: [{"id": int, "reason_<lang>": str}]}: what fits the question, the rest of an odd answer is dropped."""
+    return {name: [{"id": x["id"], **{k: v for k, v in x.items() if k.startswith("reason") and isinstance(v, str)}}
+                   for x in lst if isinstance(x, dict) and isinstance(x.get("id"), int)]
+            for name, lst in answer.items() if isinstance(lst, list)}
 
 
 def rows_prompt(profile, rows, reasons_only=True):

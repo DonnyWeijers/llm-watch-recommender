@@ -235,7 +235,19 @@ class Calls(unittest.TestCase):
         self.answers(TimeoutError(), 'Sure: {"titles": []}')
         self.assertEqual(rec.ask("x", "m"), ({"titles": []}, 0.01))
         self.answers('{"titles": [', '{"titles": [1]}')
-        self.assertEqual(rec.ask("x", "m")[0], {"titles": [1]})
+        self.assertEqual(rec.ask("x", "m"), ({"titles": [1]}, 0.02))  # both tries cost money
+
+    def test_an_answer_that_is_no_object_fails_and_still_costs(self):
+        self.answers("[]", "[]")
+        with self.assertRaises(ValueError) as e:
+            rec.ask("x", "m")
+        self.assertEqual(e.exception.usd, 0.02)
+
+    def test_odd_answers_are_dropped_and_do_not_crash(self):
+        self.assertEqual(rec.clean_rows({"series": 3, "films": [{"id": [1]}, "x", {"id": 2, "reason_en": ["a"]}, {"id": 5, "reason_en": "b"}]}),
+                         {"films": [{"id": 2}, {"id": 5, "reason_en": "b"}]})
+        self.assertEqual(rec.resolve_all(FakeTmdb(), {"titles": 3}), [])
+        self.assertEqual(rec.resolve_all(FakeTmdb(), {"titles": [{"title": ["x"]}]}), [])
 
     def test_refused_call_is_not_repeated(self):
         self.answers(RuntimeError("HTTP 402"), "{}")
@@ -254,6 +266,7 @@ class Bench(unittest.TestCase):
             cases = list(bench.hidden_cases("a", res))
             bench.MIN_TITLES = old
         self.assertEqual(len(cases), bench.FOLDS)
+        self.assertIn('"today": "2025-01-02"', cases[0]["text"])  # the newest row, so tomorrow's prompt is the same
         case = cases[0]
         self.assertEqual(len(case["truth"]), 2)
         for _, i in case["truth"]:

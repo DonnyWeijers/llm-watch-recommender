@@ -61,11 +61,12 @@ Seven people had a weekly page for 12 weeks (October to December 2026). We compa
 |---|---|
 | Their own watchlist | 11 of 64 |
 | Continue watching | 7 of 63 |
-| New in the library | 6 of 163 |
 | Top 10 of the week | 2 of 313 |
+| New in the library | 1 of 163 |
 | All personal suggestions | 1 of 1,198 |
 
-Viewing on streaming services is not in there, so these are lower bounds.
+A tip counts as used when they requested or played it afterwards, and had not chosen it before. In the first two rows, which hold
+their own titles, a later play counts. Viewing on streaming services is not in there, so these are lower bounds.
 
 - **The candidates were the problem.** Of 47 titles people chose themselves, 10 were candidates and 1 was in the top 12 of a row.
 - **A vote limit hid what they wanted.** 21 of the 47 had under 25 votes on TMDB, many of them documentaries and reality

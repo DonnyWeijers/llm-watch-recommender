@@ -49,8 +49,12 @@ def dated_rows(f):
         return list(csv.DictReader(fh))
 
 
+def dates_in(hist):
+    return sorted(d for f in hist.glob("*history*.csv") for r in dated_rows(f) if (d := rec.row_date(r)))
+
+
 def cutoffs_for(hist):
-    dates = sorted(d for f in hist.glob("*history*.csv") for r in dated_rows(f) if (d := rec.row_date(r)))
+    dates = dates_in(hist)
     if len(dates) < 20:
         return []
     return [dates[int(len(dates) * float(q))] for q in os.environ.get("CUTS", "0.75 0.85").split()]

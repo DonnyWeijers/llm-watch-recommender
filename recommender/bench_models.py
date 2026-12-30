@@ -46,8 +46,9 @@ SPENT, LOCK = [0.0], threading.Lock()
 
 
 def replay(tmdb, hist, cut=None):
-    """build() without LLM candidates on the history before <cut> (None: all of it, watchlists left out)."""
-    rec.NOW, rec.AI_CANDIDATES = cut or dt.date.today(), False
+    """build() without LLM candidates on the history before <cut>. None: all of it, watchlists left out, on the date of its
+    newest row. A fixed date keeps the prompt the same tomorrow, so the kept answers stay valid until a new export."""
+    rec.NOW, rec.AI_CANDIDATES = cut or max(ev.dates_in(hist), default=dt.date.today()), False
     with tempfile.TemporaryDirectory() as tmp:
         ev.filtered_copy(hist, cut or dt.date.max, Path(tmp))
         truth = ev.truth_for(tmdb, hist, rec.read_history(Path(tmp))) if cut else set()
@@ -63,6 +64,7 @@ def hidden_cases(who, res):
 
 
 def candidate_case(who, test, label, pos, res, truth):
+    truth = truth - {rec.key_of(a) for a in pos}  # the same title under another spelling is in the prompt
     return {"job": "candidates", "who": who, "test": test, "label": label, "now": rec.NOW, "truth": truth,
             "seen": {rec.key_of(a) for a in pos} | (res["seen"] - truth),
             "text": rec.taste_prompt(pos, res["neg"], res["prefs"])}
@@ -101,6 +103,8 @@ def ask(config, text):
         answer, usd = rec.ask(text, model, effort)
     except Exception as e:  # noqa: BLE001 - one failed call must not lose the others
         rec.log(f"{config}: {type(e).__name__} {str(e)[:150]}")
+        with LOCK:
+            SPENT[0] += getattr(e, "usd", 0)
         return None
     with LOCK:
         SPENT[0] += usd
@@ -114,7 +118,7 @@ def score_candidates(tmdb, case, answer):
     found = {(k, x["id"]): x for k, x in rec.resolve_all(tmdb, answer)}
     new = [k for k in found if k not in case["seen"]]
     hits = [k for k in new if k in case["truth"]]
-    named = len(answer.get("titles") or [])
+    named = len(rec.titles_in(answer))
     return {"named": named, "wasted": named - len(new), "hits": len(hits), "hits12": len(set(new[:12]) & case["truth"]),
             "niche": sum((found[k].get("vote_count") or 0) < 1000 for k in hits)}
 
@@ -122,7 +126,7 @@ def score_candidates(tmdb, case, answer):
 def score_reasons(case, answer):
     want = {(n, s["id"]) for n, lst in case["rows"].items() for s in lst}
     got = {(n, x["id"]): [x.get(f"reason_{lang}") or "" for lang in rec.REASON_LANGS]
-           for n, lst in answer.items() if isinstance(lst, list) for x in lst if isinstance(x, dict) and (n, x.get("id")) in want}
+           for n, lst in rec.clean_rows(answer).items() for x in lst if (n, x["id"]) in want}
     texts = [t for ts in got.values() for t in ts if t]
     return {"cover": sum(all(ts) for ts in got.values()) / max(len(want), 1),
             "too_long": sum(len(t) > 90 for t in texts) / max(len(texts), 1)}, got
@@ -144,18 +148,20 @@ def judge(case, reasons):
                     "reasons": {chr(65 + i): reasons[c].get((n, s["id"]), []) for i, c in enumerate(names)}}
                    for n, s in titles]}, ensure_ascii=False)
     got = ask(JUDGE, text)
-    scores = (got or {}).get("answer", {}).get("scores") or {}
+    scores = (got or {}).get("answer", {}).get("scores")
+    scores = scores if isinstance(scores, dict) else {}
     return {c: scores[chr(65 + i)] for i, c in enumerate(names) if isinstance(scores.get(chr(65 + i)), (int, float))}
 
 
 def run(tmdb, cases, configs):
-    """-> {config: {test: summary}}, only over the cases every config answered (a config that often fails is left out)."""
+    """-> {config: {test: summary}}, only over the cases every config answered. A config that fails much more often than the
+    best one is left out; when BUDGET ran out all of them miss the same cases, and the rest still counts."""
     (rec.DATA / "bench").mkdir(parents=True, exist_ok=True)
     jobs = [(c, case) for case in cases for c in configs]
     with ThreadPoolExecutor(8) as pool:
         got = dict(zip([(c, id(case)) for c, case in jobs], pool.map(lambda j: ask(j[0], j[1]["text"]), jobs)))
     answered = {c: sum(got[(c, id(case))] is not None for case in cases) for c in configs}
-    for c in [c for c in configs if answered[c] < 0.8 * len(cases)]:
+    for c in [c for c in configs if answered[c] < max(0.8 * max(answered.values()), 1)]:
         print(f"left out: {c} answered {answered[c]} of {len(cases)}")
         configs = [x for x in configs if x != c]
     out = {c: {} for c in configs}
@@ -169,7 +175,7 @@ def run(tmdb, cases, configs):
                 if case["job"] == "candidates":
                     rows.append(score_candidates(tmdb, case, answer))
                 elif case["job"] == "pick":
-                    rows.append({"hits12": len(set(ev.picks_ranking(case["rows"], answer)[:12]) & case["truth"])})
+                    rows.append({"hits12": len(set(ev.picks_ranking(case["rows"], rec.clean_rows(answer))[:12]) & case["truth"])})
                 else:
                     row, case.setdefault("texts", {})[c] = score_reasons(case, answer)
                     rows.append(row)
