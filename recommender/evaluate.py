@@ -188,6 +188,7 @@ def main():
         print("  sources (share of later-watched titles in the pool via it · only via it): " + ", ".join(
             f"{x} {v['pool']:.0%}·{v['only']:.0%}" for x, v in u["sources"].items()))
     print(f"\nLLM cost ${rec.COST['usd']:.4f}")
+    return report
 
 
 if __name__ == "__main__":

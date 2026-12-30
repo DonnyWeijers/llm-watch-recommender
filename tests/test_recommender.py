@@ -159,6 +159,31 @@ class BuildEndToEnd(unittest.TestCase):
         self.assertIn(res["pool"][0]["because"], {"Show 1", "Show 2", "Show 3"})
 
 
+    def test_signals_and_refused_titles(self):
+        played = {"kind": "tv", "id": 5, "kinds": {"watched"}, "episodes": 4, "last": dt.date.today(), "service": "jellyfin"}
+        asked = {"kind": "tv", "id": 6, "kinds": {"requested"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            write_csv(Path(tmp) / "netflix-history.csv", ["Title", "Date"], [["Show 1: Season 1: Episode 1", "2025-01-01"]])
+            res = rec.build(FakeTmdb(), Path(tmp), [played, asked], {("tv", 7)})
+        self.assertEqual({a["id"] for a in res["pos"]}, {1, 5, 6})
+        self.assertFalse({5, 6, 7} & {s["id"] for s in res["pool"]})  # watched, asked for and refused
+        self.assertEqual([d["id"] for d, w in res["neg"]], [7])
+
+    def test_the_llms_own_suggestions_get_a_row(self):
+        old = rec.AI_CANDIDATES, rec.openrouter_key, rec.ai_candidates
+        rec.AI_CANDIDATES, rec.openrouter_key = True, lambda: "key"
+        rec.ai_candidates = lambda *a: [("tv", {"id": 9}), ("tv", {"id": 2}), ("tv", {"id": 10})]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                write_csv(Path(tmp) / "netflix-history.csv", ["Title", "Date"],
+                          [[f"Show {i}: Season 1: Episode 1", "2025-01-01"] for i in (1, 2, 3)])
+                res = rec.build(FakeTmdb(), Path(tmp))
+        finally:
+            rec.AI_CANDIDATES, rec.openrouter_key, rec.ai_candidates = old
+        self.assertEqual([s["id"] for s in rec.finds(res, {})], [9, 10])  # 2 is watched already
+        self.assertEqual([s["id"] for s in rec.finds(res, {"series": [{"kind": "tv", "id": 9}]})], [10])
+
+
 class Rotation(unittest.TestCase):
     def test_rests_after_three_runs_and_comes_back(self):
         weeks = {f"{dt.date(2026, 1, 4) + dt.timedelta(days=7 * i)}": [["tv", 1]] + ([["tv", 2]] if i else []) for i in range(3)}

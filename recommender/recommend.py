@@ -338,9 +338,13 @@ def match(tmdb, it):
 
 # ---------------------------------------------------------------- profile + candidates
 
-def kw_ids(d):
+def keywords(d):
     k = d.get("keywords") or {}
-    return [x["id"] for x in k.get("keywords", k.get("results", []))]
+    return k.get("keywords", k.get("results", []))
+
+
+def kw_ids(d):
+    return [x["id"] for x in keywords(d)]
 
 
 def providers(d):
@@ -376,6 +380,9 @@ def recency(it):
     return max(0.5 ** (max((NOW - last).days, 0) / 365 / HALF_LIFE_YEARS), 0.25)
 
 
+EXTRA_WEIGHT = {"watchlist": 1.0, "finished": 1.0, "binged": 0.5, "requested": 1.5, "more": 1.5}
+
+
 def anchor_weight(it, kind, movie_base=2.0):
     k = it["kinds"]
     if "disliked" in k or ("abandoned" in k and not {"loved", "liked"} & k):
@@ -389,13 +396,46 @@ def anchor_weight(it, kind, movie_base=2.0):
         w += 2.0
     elif "liked" in k:
         w += 1.0
-    if "watchlist" in k:
-        w += 1.0
+    w += sum(extra for kind_, extra in EXTRA_WEIGHT.items() if kind_ in k)
     return w * recency(it)
 
 
-def build(tmdb, hist):
-    """History -> anchors, taste profile, scored candidate pool. Returns everything evaluate.py and the page need."""
+def add_signals(tmdb, anchors, signals):
+    """What the user did elsewhere (a media server, a request app, buttons on the page), merged into the anchors."""
+    by_key = {(a["kind"], a["id"]): a for a in anchors}
+    for x in signals:
+        a = by_key.get((x["kind"], x["id"]))
+        if not a:
+            d = tmdb.details(x["kind"], x["id"])
+            if not d:
+                continue
+            title = d.get("name") or d.get("title")
+            a = by_key[(x["kind"], x["id"])] = {
+                "kind": x["kind"], "id": x["id"], "details": d, "title": title,
+                "item": {"name": title, "alt": None, "year": None, "hint": x["kind"], "episodes": 0, "seasons": set(),
+                         "kinds": set(), "services": set(), "last": None}}
+            anchors.append(a)
+        it, eps, last = a["item"], x.get("episodes", 0), x.get("last")
+        it["kinds"] |= set(x["kinds"])
+        it["services"].add(x.get("service", "signals"))
+        it["episodes"] += eps
+        if x.get("season"):
+            it["seasons"].add(x["season"])
+        if last:
+            it["last"] = max(filter(None, (it["last"], last)))
+            # a series: finished (80 % of TMDB's episodes) or stalled (1 or 2 episodes, untouched for 3 weeks)
+            total = a["details"].get("number_of_episodes") or 0
+            if x["kind"] == "tv" and "watched" in x["kinds"] and total:
+                if eps >= 3 and eps >= 0.8 * total:
+                    it["kinds"].add("finished")
+                elif eps <= 2 and total > eps and (NOW - last).days > 21 and not {"loved", "liked"} & it["kinds"]:
+                    it["kinds"].add("abandoned")
+
+
+def build(tmdb, hist, signals=(), refused=frozenset()):
+    """History -> anchors, taste profile, scored candidate pool. Returns everything evaluate.py and the page need.
+    signals: [{"kind", "id", "kinds": {"watched", "liked", "requested", "more", ...}, "episodes", "season", "last",
+    "service"}] from other sources than the exports. refused: {(kind, id)} the user never wants to see."""
     items = read_history(hist)
     overrides = read_overrides(hist)
     anchors, unmatched = [], []
@@ -426,15 +466,17 @@ def build(tmdb, hist):
         anchors.append({"kind": m[0], "id": m[1], "item": it, "details": d,
                         "title": d.get("name") or d.get("title")})
     log(f"history: {len(items)} titles, {len(anchors)} matched, {len(unmatched)} unmatched")
+    add_signals(tmdb, anchors, signals)
 
     # films vs series: a film counts 2 for someone who mostly watches series, up to 4 for a film watcher
     watched = [a for a in anchors if "watched" in a["item"]["kinds"]]
     film_share = sum(a["kind"] == "movie" for a in watched) / len(watched) if watched else 0.5
     for a in anchors:
-        a["weight"] = anchor_weight(a["item"], a["kind"], movie_base=2.0 + 2.0 * film_share)
-    seen = {(a["kind"], a["id"]) for a in anchors
-            if {"watched", "disliked", "abandoned", "loved", "liked"} & a["item"]["kinds"]}
-    watchlist = {(a["kind"], a["id"]) for a in anchors if "watchlist" in a["item"]["kinds"]} - seen
+        a["weight"] = 0.0 if key_of(a) in refused else anchor_weight(a["item"], a["kind"], movie_base=2.0 + 2.0 * film_share)
+    seen = {key_of(a) for a in anchors
+            if {"watched", "disliked", "abandoned", "loved", "liked"} & a["item"]["kinds"]} | set(refused)
+    requested = {key_of(a) for a in anchors if "requested" in a["item"]["kinds"]}
+    watchlist = {key_of(a) for a in anchors if "watchlist" in a["item"]["kinds"]} - seen - requested
 
     # taste profile. Keywords weigh by how distinctive they are (idf: "murder" is in half their titles, "amnesia" in
     # three); thumbs down pulls its genres and keywords down, abandoned titles a little.
@@ -446,10 +488,11 @@ def build(tmdb, hist):
     neg = []
     for a in anchors:
         k = a["item"]["kinds"]
-        if "disliked" in k:
+        if "disliked" in k or key_of(a) in refused:
             neg.append((a["details"], -1.5))
         elif "abandoned" in k and not {"loved", "liked"} & k:
             neg.append((a["details"], -0.3))
+    neg += [(d, -1.5) for k in sorted(refused - {key_of(a) for a in anchors}) if (d := tmdb.details(*k))]
     genre_w, kw_w, country_w = {}, {}, {}
     for d, w in [(a["details"], a["weight"]) for a in pos] + neg:
         s = summary("tv" if "name" in d else "movie", d)
@@ -467,7 +510,7 @@ def build(tmdb, hist):
 
     def add(kind, r, score, because=None, tag=None):
         key = (kind, r["id"])
-        if key in seen or key in watchlist:
+        if key in seen or key in watchlist or key in requested:
             return
         c = cand.setdefault(key, {"anchor": 0.0, "because": {}, "tags": set(), "src": set()})
         c["anchor"] += score
@@ -609,7 +652,14 @@ def build(tmdb, hist):
                               for a in sorted(pos, key=lambda a: -a["weight"])[:25]],
                "persona": prefs.get("persona") or "someone",
                "not_for_them": [summary("tv" if "name" in d else "movie", d)["title"] for d, w in neg if w <= -1.5][:15]}
+    def names(field, weights, n):
+        name = {x["id"]: x["name"] for a in anchors for x in field(a["details"])}
+        return [(name.get(k, str(k)), round(w, 2)) for k, w in sorted(weights.items(), key=lambda kv: -kv[1])[:n]]
+
     return {"anchors": anchors, "pool": pool, "seen": seen, "unmatched": unmatched, "profile": profile,
+            "requested": requested, "watchlist": watchlist, "taste": taste, "skip": skip,
+            "providers": [SERVICE_PROVIDERS[x] for x in svc] or DEFAULT_PROVIDERS,
+            "top_keywords": names(keywords, kw_w, 15), "top_genres": names(lambda d: d.get("genres", []), genre_w, 8),
             "src_count": dict(src_count), "cand_src": {k: sorted(c["src"]) for k, c in cand.items()},
             "pos": pos, "neg": neg, "prefs": prefs}
 
@@ -753,7 +803,7 @@ def resting(shown):
 
 
 def row_lists(res, n=35, rest=frozenset()):
-    pool = [s for s in res["pool"] if key_of(s) not in rest]
+    pool = sorted(res["pool"], key=lambda s: key_of(s) in rest)  # resting titles only fill up a row that is too short
     return {name: [s for s in pool if test(s)][:n] for name, _, test in SECTION_DEFS}
 
 
@@ -775,7 +825,7 @@ def rows_prompt(profile, rows, reasons_only=True):
     if reasons_only:
         task = (f"You help {profile['persona']} find new series and films, based on what they watched. For EVERY title "
                 f"in every section, write one short, warm reason (max 90 characters) in each of these languages: {langs}; "
-                "address them as 'you' and name a title they watched where possible. Use only ids from the sections. "
+                "address them informally ('you', in Dutch 'je') and name a title they watched where possible. Use only ids from the sections. "
                 f'Answer as JSON: {{"<section>": [{{"id": <id>, {keys}}}]}}.')
     else:
         task = (f"You help {profile['persona']} find new series and films, based on what they watched. Pick 8 to "
